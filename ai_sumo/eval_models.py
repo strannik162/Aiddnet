@@ -47,6 +47,8 @@ def main():
     ap.add_argument("--map", default="block")
     ap.add_argument("--netport-base", type=int, default=27100)
     args_cli = ap.parse_args()
+    print("[!] eval_models играет ОДНУ посадку: agent 0 имеет большой перевес. "
+          "Для честного сравнения используйте tournament.py или запустите дважды с обратным --a/--b.")
 
     args = SimpleNamespace(
         exe=os.path.join(REPO, "build-release", "DDNet-Trainer.exe"),
