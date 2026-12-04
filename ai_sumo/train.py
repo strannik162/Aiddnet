@@ -17,6 +17,7 @@ DDNet AI Sumo — обучение PPO.
 """
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import os
 import signal
 import socket
@@ -787,7 +788,7 @@ class PPO:
                     totals["clipfrac"] += clipfrac
                     updates += 1
         finally:
-            torch.set_num_threads(1)
+            torch.set_num_threads(args.inf_threads)
 
         updates = max(updates, 1)
         return {k: v / updates for k, v in totals.items()}
@@ -881,6 +882,8 @@ def parse_args():
     p.add_argument("--max-grad-norm", type=float, default=0.5)
     p.add_argument("--device", default="cpu")
     p.add_argument("--update-threads", type=int, default=4)
+    p.add_argument("--inf-threads", type=int, default=1, help="число потоков torch (intra-op) на инференсе в роллауте")
+    p.add_argument("--parallel-opp", type=int, default=1, help="1 = считать действия ученика и соперника параллельно в 2 потока")
 
     p.add_argument("--checkpoint-dir", default=os.path.join(here, "checkpoints"))
     p.add_argument("--log-dir", default=os.path.join(here, "logs"))
@@ -934,12 +937,13 @@ def main():
     torch.manual_seed(args.seed)
     np.random.seed(args.seed)
     try:
-        torch.set_num_threads(1)
+        torch.set_num_threads(args.inf_threads)
         torch.set_num_interop_threads(1)
     except RuntimeError:
         pass
     device = torch.device(args.device)
     rng = np.random.default_rng(args.seed)
+    rng_opp = np.random.default_rng(args.seed + 1000003)
 
     env = VectorEnv(args)
     try:
@@ -1128,6 +1132,24 @@ def main():
             buf_hl = np.empty((T, W, ppo.model.hidden), dtype=np.float32)
         actions_env = np.empty((W, 2, env.num_heads), dtype=np.int32)
 
+        opp_pool = ThreadPoolExecutor(max_workers=1) if args.parallel_opp else None
+
+        def _compute_opp(s1_arr, g1_arr, opp_m):
+            if args.opponent == "mirror":
+                a1_out, _, _, _, _ = ppo.model.act_mem(
+                    s1_arr, grids_to_bits(g1_arr), mem_hs, mem_hl, rng_opp)
+                return a1_out
+            if args.opponent in ("frozen", "ghost", "fixed") and opp_m is not None:
+                if getattr(opp_m, "use_memory", False):
+                    z1 = np.zeros((W, opp_m.hidden), dtype=np.float32)
+                    a1_out, _, _, _, _ = opp_m.act_mem(
+                        s1_arr, grids_to_bits(g1_arr), z1, z1, rng_opp)
+                    return a1_out
+                a1_out, _, _, _ = opp_m.act_numpy(
+                    torch.from_numpy(s1_arr), torch.from_numpy(grids_to_bits(g1_arr)), rng_opp)
+                return a1_out
+            return np.stack([rng_opp.integers(0, n, size=W) for n in head_sizes], axis=1).astype(np.int32)
+
         while not args.eval_only:
             if deadline is not None:
                 if time.time() >= deadline:
@@ -1189,6 +1211,8 @@ def main():
                     s1 = np.ascontiguousarray(obs_scalars[:, 1, :])
                     g1 = obs_grids[:, 1, :]
 
+                    fut_a1 = opp_pool.submit(_compute_opp, s1, g1, opp_model) if opp_pool is not None else None
+
                     if use_mem:
                         buf_hs[_t] = mem_hs
                         buf_hl[_t] = mem_hl
@@ -1198,21 +1222,10 @@ def main():
                         a0, lp0, v0, _ent = ppo.model.act_numpy(
                             torch.from_numpy(s0), torch.from_numpy(grids_to_bits(g0)), rng)
 
-                    if args.opponent == "mirror":
-                        a1, _, _, _, _ = ppo.model.act_mem(
-                            s1, grids_to_bits(g1), mem_hs, mem_hl, rng)
-                    elif args.opponent in ("frozen", "ghost", "fixed") and opp_model is not None:
-                        if getattr(opp_model, "use_memory", False):
-                            # Снимки лиги наследуют класс ученика; им память не нужна —
-                            # играют от нулевого состояния.
-                            z1 = np.zeros((W, opp_model.hidden), dtype=np.float32)
-                            a1, _, _, _, _ = opp_model.act_mem(
-                                s1, grids_to_bits(g1), z1, z1, rng)
-                        else:
-                            a1, _, _, _ = opp_model.act_numpy(
-                                torch.from_numpy(s1), torch.from_numpy(grids_to_bits(g1)), rng)
+                    if fut_a1 is not None:
+                        a1 = fut_a1.result()
                     else:
-                        a1 = np.stack([rng.integers(0, n, size=W) for n in head_sizes], axis=1).astype(np.int32)
+                        a1 = _compute_opp(s1, g1, opp_model)
 
                 actions_env[:, 0, :] = a0
                 actions_env[:, 1, :] = a1
@@ -1341,6 +1354,8 @@ def main():
         else:
             print("авто-экспорт отключён (--export 0)")
     finally:
+        if "opp_pool" in locals() and opp_pool is not None:
+            opp_pool.shutdown(wait=False)
         env.close()
 
 
