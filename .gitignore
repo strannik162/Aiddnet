@@ -1,0 +1,11 @@
+
+# AI DDNet
+build/
+build-release/
+ddnet-libs/
+*.out
+*.err
+__pycache__/
+ai_sumo/logs*/**
+models/**/worker_*.log
+
