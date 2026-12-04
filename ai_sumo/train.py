@@ -1162,8 +1162,11 @@ def main():
                 opp_model = ghost_model
 
             same_model = (not use_mem) and (args.opponent == "mirror" or opp_model is ppo.model)
+            inf_sec = 0.0
+            env_sec = 0.0
 
             for _t in range(T):
+                t0 = time.perf_counter()
                 # Агент 0 — ученик, агент 1 — противник.
                 # Сначала сохраняем текущие наблюдения агента 0 в буфер роллаута
                 # (env.step перезапишет obs_scalars/obs_grids на месте).
@@ -1213,7 +1216,10 @@ def main():
 
                 actions_env[:, 0, :] = a0
                 actions_env[:, 1, :] = a1
+                t1 = time.perf_counter()
+                inf_sec += t1 - t0
                 (obs_scalars, obs_grids), rewards, dones = env.step(actions_env)
+                env_sec += time.perf_counter() - t1
 
                 if use_mem:
                     mem_hs = hs_new
@@ -1293,10 +1299,10 @@ def main():
                 window_time = max(now - last_log_time, 1e-6)
                 tick_rate = env.total_ticks / max(elapsed, 1e-6)
                 print(
-                    "итер %4d | решений %8d | %.0f реш/с | %.0f тик/с (%.0fx) | roll %.2fs upd %.2fs | эпизодов %5d (таймаут %4d, ничьих %4d) | "
+                    "итер %4d | решений %8d | %.0f реш/с | %.0f тик/с (%.0fx) | roll %.2fs (inf %.2f env %.2f) upd %.2fs | эпизодов %5d (таймаут %4d, ничьих %4d) | "
                     "WR %.2f | ср.длина %5.1f | R %.2f | pi %.4f | v %.4f | H %.3f | KL %.4f" %
                     (iteration, decisions_done, window_decisions / window_time, tick_rate, tick_rate / 50.0,
-                     roll_sec, upd_sec,
+                     roll_sec, inf_sec, env_sec, upd_sec,
                      stats["episodes"], stats["timeouts"], stats["draws"], winrate, stats["avg_len"],
                      episode_rewards, metrics["policy_loss"], metrics["value_loss"],
                      metrics["entropy"], metrics["kl"])
