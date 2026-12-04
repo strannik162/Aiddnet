@@ -96,15 +96,18 @@ def send_msg(sock, msg_type, payload=b""):
 # ---------------------------------------------------------------------------
 # Наблюдения -> вход сети
 # ---------------------------------------------------------------------------
+_GRID_LUT = np.zeros((256, NUM_PLANES), dtype=np.float32)
+for _i in range(256):
+    _GRID_LUT[_i, 0] = 1.0 if (_i & MASK_SOLID) else 0.0
+    _GRID_LUT[_i, 1] = 1.0 if (_i & MASK_NOHOOK) else 0.0
+    _GRID_LUT[_i, 2] = 1.0 if (_i & MASK_HAZARD) else 0.0
+    _GRID_LUT[_i, 3] = 1.0 if (_i & MASK_OPPONENT) else 0.0
+
+
 def grids_to_bits(grids):
-    """uint8 [N, 225] -> float32 [N, 225*4] (плоскости solid/nohook/hazard/opponent)."""
+    """uint8 [N, 225] -> float32 [N, 225*4] одной таблицей, без 4 проходов."""
     grids = np.asarray(grids, dtype=np.uint8)
-    bits = np.empty((grids.shape[0], grids.shape[1], NUM_PLANES), dtype=np.float32)
-    bits[:, :, 0] = (grids & MASK_SOLID) != 0
-    bits[:, :, 1] = (grids & MASK_NOHOOK) != 0
-    bits[:, :, 2] = (grids & MASK_HAZARD) != 0
-    bits[:, :, 3] = (grids & MASK_OPPONENT) != 0
-    return bits.reshape(grids.shape[0], -1)
+    return _GRID_LUT[grids].reshape(grids.shape[0], -1)
 
 
 # ---------------------------------------------------------------------------
@@ -407,44 +410,24 @@ class SumoPolicy(nn.Module):
         self.heads = nn.ModuleList([nn.Linear(hidden, n) for n in self.head_sizes])
         self.value = nn.Linear(hidden, 1)
         self._fast = None
+        self._fast_w = None
         self._head_slices = None
 
     def refresh_fast(self):
-        """Собирает трассированный инференс.
-
-        В обычном forward 10 отдельных вызовов linear (6 голов + value + 3 слоя),
-        и на батче 16 почти всё время уходит на накладные расходы диспетчера
-        torch, а не на сами умножения. Здесь все головы и value склеены в один
-        матмул, а весь forward трассируется в один граф.
-        """
+        """Кэширует contiguous-веса для прямого addmm-инференса (без TorchScript)."""
         try:
-            grid_inputs = self.fc_grid[0].weight.shape[1]
-            num_scalars = self.fc_scalars[0].weight.shape[1]
             w_out = torch.cat([h.weight.detach() for h in self.heads] + [self.value.weight.detach()], dim=0)
             b_out = torch.cat([h.bias.detach() for h in self.heads] + [self.value.bias.detach()], dim=0)
-
-            class _Fused(nn.Module):
-                def __init__(m):
-                    super().__init__()
-                    m.fc_g = self.fc_grid[0]
-                    m.fc_s = self.fc_scalars[0]
-                    m.tr = self.trunk[0]
-                    m.register_buffer("w_out", w_out.clone())
-                    m.register_buffer("b_out", b_out.clone())
-
-                def forward(m, grid_bits, scalars):
-                    h = torch.relu(m.fc_g(grid_bits))
-                    s = torch.relu(m.fc_s(scalars))
-                    t = torch.relu(m.tr(torch.cat([h, s], dim=1)))
-                    return t @ m.w_out.T + m.b_out
-
-            fused = _Fused().eval()
-            with torch.no_grad():
-                traced = torch.jit.trace(
-                    fused,
-                    (torch.zeros(1, grid_inputs, dtype=torch.float32),
-                     torch.zeros(1, num_scalars, dtype=torch.float32)))
-            self._fast = torch.jit.freeze(traced)
+            self._fast_w = (
+                self.fc_grid[0].weight.detach().contiguous(),
+                self.fc_grid[0].bias.detach().contiguous(),
+                self.fc_scalars[0].weight.detach().contiguous(),
+                self.fc_scalars[0].bias.detach().contiguous(),
+                self.trunk[0].weight.detach().contiguous(),
+                self.trunk[0].bias.detach().contiguous(),
+                w_out.contiguous(),
+                b_out.contiguous(),
+            )
             slices, start = [], 0
             for n in self.head_sizes:
                 slices.append((start, start + n))
@@ -452,7 +435,7 @@ class SumoPolicy(nn.Module):
             self._head_slices = slices
         except Exception as exc:  # noqa: BLE001
             print("[!] быстрый инференс не собрался (%s) — работаю обычным путём" % exc)
-            self._fast = None
+            self._fast_w = None
 
     def encode(self, scalars, grid_bits):
         return self.trunk(torch.cat([self.fc_grid(grid_bits), self.fc_scalars(scalars)], dim=1))
@@ -465,10 +448,14 @@ class SumoPolicy(nn.Module):
 
     @torch.no_grad()
     def act_numpy(self, scalars, grid_bits, rng):
-        """Быстрое сэмплирование: сеть на torch, выбор действий одной пачкой numpy."""
-        if self._fast is not None:
+        """Быстрое сэмплирование: прямой addmm по кэшу весов, без TorchScript."""
+        if getattr(self, "_fast_w", None) is not None:
+            wg, bg, ws, bs, wt, bt, wo, bo = self._fast_w
             with torch.inference_mode():
-                out = self._fast(grid_bits, scalars)
+                h = torch.relu(torch.addmm(bg, grid_bits, wg.t()))
+                s = torch.relu(torch.addmm(bs, scalars, ws.t()))
+                t = torch.relu(torch.addmm(bt, torch.cat([h, s], dim=1), wt.t()))
+                out = torch.addmm(bo, t, wo.t())
             out_np = out.numpy()
         else:
             logits, value = self.forward(scalars, grid_bits)
@@ -556,44 +543,24 @@ class SumoPolicyMem(SumoPolicy):
         self.heads = nn.ModuleList([nn.Linear(hidden, n) for n in self.head_sizes])
         self.value = nn.Linear(hidden, 1)
         self._fast = None
+        self._fast_w = None
         self._head_slices = None
 
     def refresh_fast(self):
-        """Трассированный инференс с памятью: GRU + все головы одним матмулом."""
+        """Кэширует contiguous-веса; GRU остаётся модулем, головы — один addmm."""
         try:
-            grid_inputs = self.fc_grid[0].weight.shape[1]
-            num_scalars = self.fc_scalars[0].weight.shape[1]
             w_out = torch.cat([h.weight.detach() for h in self.heads] + [self.value.weight.detach()], dim=0)
             b_out = torch.cat([h.bias.detach() for h in self.heads] + [self.value.bias.detach()], dim=0)
-
-            class _FusedMem(nn.Module):
-                def __init__(m):
-                    super().__init__()
-                    m.fc_g = self.fc_grid[0]
-                    m.fc_s = self.fc_scalars[0]
-                    m.tr = self.trunk[0]
-                    m.gru = self.gru
-                    m.register_buffer("w_out", w_out.clone())
-                    m.register_buffer("b_out", b_out.clone())
-
-                def forward(m, grid_bits, scalars, h_short, h_long):
-                    g = torch.relu(m.fc_g(grid_bits))
-                    s = torch.relu(m.fc_s(scalars))
-                    if self.use_long:
-                        t = torch.relu(m.tr(torch.cat([g, s, h_long], dim=1)))
-                    else:
-                        t = torch.relu(m.tr(torch.cat([g, s], dim=1)))
-                    h = m.gru(t, h_short)
-                    return h, (t + h) @ m.w_out.T + m.b_out
-
-            fused = _FusedMem().eval()
-            H = self.hidden
-            with torch.no_grad():
-                traced = torch.jit.trace(
-                    fused,
-                    (torch.zeros(1, grid_inputs), torch.zeros(1, num_scalars),
-                     torch.zeros(1, H), torch.zeros(1, H)))
-            self._fast_mem = torch.jit.freeze(traced)
+            self._fast_w = (
+                self.fc_grid[0].weight.detach().contiguous(),
+                self.fc_grid[0].bias.detach().contiguous(),
+                self.fc_scalars[0].weight.detach().contiguous(),
+                self.fc_scalars[0].bias.detach().contiguous(),
+                self.trunk[0].weight.detach().contiguous(),
+                self.trunk[0].bias.detach().contiguous(),
+                w_out.contiguous(),
+                b_out.contiguous(),
+            )
             slices, start = [], 0
             for n in self.head_sizes:
                 slices.append((start, start + n))
@@ -601,7 +568,7 @@ class SumoPolicyMem(SumoPolicy):
             self._head_slices = slices
         except Exception as exc:  # noqa: BLE001
             print("[!] быстрый инференс с памятью не собрался (%s)" % exc)
-            self._fast_mem = None
+            self._fast_w = None
 
     def init_state(self, batch, device):
         z = torch.zeros(batch, self.hidden, device=device)
@@ -655,9 +622,17 @@ class SumoPolicyMem(SumoPolicy):
         g = torch.from_numpy(grid_np)
         hs = torch.from_numpy(h_short_np)
         hl = torch.from_numpy(h_long_np)
-        if getattr(self, "_fast_mem", None) is not None:
+        if getattr(self, "_fast_w", None) is not None:
+            wg, bg, ws, bs, wt, bt, wo, bo = self._fast_w
             with torch.inference_mode():
-                h_new, out_t = self._fast_mem(g, s, hs, hl)
+                gg = torch.relu(torch.addmm(bg, g, wg.t()))
+                ss = torch.relu(torch.addmm(bs, s, ws.t()))
+                if self.use_long:
+                    t = torch.relu(torch.addmm(bt, torch.cat([gg, ss, hl], dim=1), wt.t()))
+                else:
+                    t = torch.relu(torch.addmm(bt, torch.cat([gg, ss], dim=1), wt.t()))
+                h_new = self.gru(t, hs)
+                out_t = torch.addmm(bo, t + h_new, wo.t())
             out = out_t.numpy()
             h_new_np = h_new.numpy()
         else:
@@ -766,29 +741,40 @@ class PPO:
         returns = batch["returns"]
 
         n = scalars_np.shape[0]
-        idx = np.arange(n)
         totals = {"policy_loss": 0.0, "value_loss": 0.0, "entropy": 0.0, "kl": 0.0, "clipfrac": 0.0}
         updates = 0
+
+        # Один раз готовим батч и его биты: дальше эпохи только режут индексы.
+        s_all = torch.from_numpy(np.ascontiguousarray(scalars_np)).to(self.device)
+        g_all = torch.from_numpy(grids_to_bits(grids_np)).to(self.device)
+        a_all = torch.from_numpy(actions.astype(np.int64)).to(self.device)
+        old_lp_all = torch.from_numpy(np.ascontiguousarray(old_logp)).to(self.device)
+        adv_all = torch.from_numpy(np.ascontiguousarray(advantages)).to(self.device)
+        ret_all = torch.from_numpy(np.ascontiguousarray(returns)).to(self.device)
+        hs_all = hl_all = None
+        if self.use_memory:
+            hs_all = torch.from_numpy(np.ascontiguousarray(batch["h_short"])).to(self.device)
+            hl_all = torch.from_numpy(np.ascontiguousarray(batch["h_long"])).to(self.device)
 
         # На обновлении выгодно много потоков, на инференсе — один.
         torch.set_num_threads(args.update_threads)
         try:
             for _epoch in range(args.epochs):
-                np.random.shuffle(idx)
+                perm = torch.randperm(n)
                 for start in range(0, n, args.minibatch):
-                    mb = idx[start:start + args.minibatch]
+                    mb = perm[start:start + args.minibatch]
                     if len(mb) < 2:
                         continue
-                    s = torch.from_numpy(scalars_np[mb].copy()).to(self.device)
-                    g = torch.from_numpy(grids_to_bits(grids_np[mb])).to(self.device)
-                    a = torch.from_numpy(actions[mb].astype(np.int64)).to(self.device)
-                    old_lp = torch.from_numpy(old_logp[mb].copy()).to(self.device)
-                    adv = torch.from_numpy(advantages[mb].copy()).to(self.device)
-                    ret = torch.from_numpy(returns[mb].copy()).to(self.device)
+                    s = s_all[mb]
+                    g = g_all[mb]
+                    a = a_all[mb]
+                    old_lp = old_lp_all[mb]
+                    adv = adv_all[mb]
+                    ret = ret_all[mb]
 
                     if self.use_memory:
-                        hs_mb = torch.from_numpy(batch["h_short"][mb].copy()).to(self.device)
-                        hl_mb = torch.from_numpy(batch["h_long"][mb].copy()).to(self.device)
+                        hs_mb = hs_all[mb]
+                        hl_mb = hl_all[mb]
                         logp, value, entropy = self.model.evaluate_mem(s, g, a, hs_mb, hl_mb)
                     else:
                         logp, value, entropy = self.model.evaluate(s, g, a)
@@ -1055,6 +1041,7 @@ def main():
                 for idx in range(min(len(opponents), len(resume_league))):
                     try:
                         opponents[idx].load_state_dict(resume_league[idx])
+                        opponents[idx].refresh_fast()
                         restored += 1
                     except Exception as exc:  # noqa: BLE001
                         print("[!] снимок лиги #%d не восстановлен: %s" % (idx, exc))
@@ -1204,7 +1191,7 @@ def main():
                     else:
                         a1, _, _, _ = ppo.model.act_numpy(
                             torch.from_numpy(s1.copy()), torch.from_numpy(grids_to_bits(g1)), rng)
-                elif args.opponent in ("frozen", "ghost") and opp_model is not None:
+                elif args.opponent in ("frozen", "ghost", "fixed") and opp_model is not None:
                     if getattr(opp_model, "use_memory", False):
                         # Снимки лиги наследуют класс ученика; им память не нужна —
                         # играют от нулевого состояния.
@@ -1314,6 +1301,7 @@ def main():
             if args.opponent != "fixed" and opponents and iteration % args.opponent_update == 0:
                 slot = (iteration // max(1, args.opponent_update)) % len(opponents)
                 opponents[slot].load_state_dict(ppo.model.state_dict())
+                opponents[slot].refresh_fast()
                 print("снимок противника #%d обновлён (итер %d)" % (slot, iteration))
 
             if iteration % args.save_every == 0:
