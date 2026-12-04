@@ -80,13 +80,19 @@ NUM_PLANES = 4
 
 
 def recv_exact(sock, size):
-    buf = bytearray()
-    while len(buf) < size:
-        chunk = sock.recv(size - len(buf))
-        if not chunk:
-            raise ConnectionError("соединение закрыто")
-        buf.extend(chunk)
+    buf = bytearray(size)
+    recv_into_exact(sock, memoryview(buf))
     return bytes(buf)
+
+
+def recv_into_exact(sock, view):
+    size = len(view)
+    got = 0
+    while got < size:
+        n = sock.recv_into(view[got:])
+        if n == 0:
+            raise ConnectionError("соединение закрыто")
+        got += n
 
 
 def send_msg(sock, msg_type, payload=b""):
@@ -96,15 +102,19 @@ def send_msg(sock, msg_type, payload=b""):
 # ---------------------------------------------------------------------------
 # Наблюдения -> вход сети
 # ---------------------------------------------------------------------------
+# Предвычисленная таблица 256×4 для мгновенного преобразования uint8-сетки в float32
+_GRID_LUT = np.zeros((256, NUM_PLANES), dtype=np.float32)
+for _v in range(256):
+    _GRID_LUT[_v, 0] = 1.0 if (_v & MASK_SOLID) else 0.0
+    _GRID_LUT[_v, 1] = 1.0 if (_v & MASK_NOHOOK) else 0.0
+    _GRID_LUT[_v, 2] = 1.0 if (_v & MASK_HAZARD) else 0.0
+    _GRID_LUT[_v, 3] = 1.0 if (_v & MASK_OPPONENT) else 0.0
+
+
 def grids_to_bits(grids):
-    """uint8 [N, 225] -> float32 [N, 225*4] (плоскости solid/nohook/hazard/opponent)."""
+    """uint8 [N, C] -> float32 [N, C*4] (плоскости solid/nohook/hazard/opponent)."""
     grids = np.asarray(grids, dtype=np.uint8)
-    bits = np.empty((grids.shape[0], grids.shape[1], NUM_PLANES), dtype=np.float32)
-    bits[:, :, 0] = (grids & MASK_SOLID) != 0
-    bits[:, :, 1] = (grids & MASK_NOHOOK) != 0
-    bits[:, :, 2] = (grids & MASK_HAZARD) != 0
-    bits[:, :, 3] = (grids & MASK_OPPONENT) != 0
-    return bits.reshape(grids.shape[0], -1)
+    return _GRID_LUT[grids].reshape(grids.shape[0], -1)
 
 
 # ---------------------------------------------------------------------------
@@ -128,37 +138,41 @@ class TrainerProcess:
 
         self.step_fmt = "<6i2f"
         self.step_head = struct.calcsize(self.step_fmt)
+        self._hdr_buf = bytearray(HEADER_SIZE)
+        self._hdr_view = memoryview(self._hdr_buf)
+        self._step_size = self.step_head + self.num_agents * (self.num_scalars * 4 + self.grid_cells)
+        self._payload_buf = bytearray(self._step_size)
+        self._payload_view = memoryview(self._payload_buf)
 
     def send_actions(self, actions):
-        payload = actions.astype("<i4").tobytes()
+        payload = actions.astype("<i4", copy=False).tobytes()
         send_msg(self.conn, MSG_ACTIONS, payload)
 
-    def recv_step(self):
-        header = recv_exact(self.conn, HEADER_SIZE)
-        magic, msg_type, size = struct.unpack(HEADER_FMT, header)
+    def recv_step_into(self, scalars_out, grids_out, rewards_out, dones_out):
+        recv_into_exact(self.conn, self._hdr_view)
+        magic, msg_type, size = struct.unpack_from(HEADER_FMT, self._hdr_buf, 0)
         if magic != MAGIC or msg_type != MSG_STEP:
             raise RuntimeError("неверный ответ тренера: magic=0x%08X type=%d" % (magic, msg_type))
-        payload = recv_exact(self.conn, size)
-        done, timeout, winner, ep_ticks, ep_index, ticks, r0, r1 = struct.unpack_from(self.step_fmt, payload, 0)
+        if size != len(self._payload_buf):
+            self._payload_buf = bytearray(size)
+            self._payload_view = memoryview(self._payload_buf)
+        recv_into_exact(self.conn, self._payload_view)
+        done, timeout, winner, ep_ticks, _ep_index, ticks, r0, r1 = struct.unpack_from(
+            self.step_fmt, self._payload_buf, 0)
 
-        scalars = np.empty((self.num_agents, self.num_scalars), dtype=np.float32)
-        grids = np.empty((self.num_agents, self.grid_cells), dtype=np.uint8)
         off = self.step_head
         for a in range(self.num_agents):
-            scalars[a] = np.frombuffer(payload, dtype=np.float32, count=self.num_scalars, offset=off)
+            scalars_out[a] = np.frombuffer(self._payload_buf, dtype=np.float32, count=self.num_scalars, offset=off)
             off += self.num_scalars * 4
-            grids[a] = np.frombuffer(payload, dtype=np.uint8, count=self.grid_cells, offset=off)
+            grids_out[a] = np.frombuffer(self._payload_buf, dtype=np.uint8, count=self.grid_cells, offset=off)
             off += self.grid_cells
 
-        info = {
-            "done": bool(done),
-            "timeout": bool(timeout),
-            "winner": int(winner),
-            "episode_ticks": int(ep_ticks),
-            "episode_index": int(ep_index),
-            "ticks": int(ticks),
-        }
-        return scalars, grids, np.array([r0, r1], dtype=np.float32), np.array([done, done], dtype=bool), info
+        rewards_out[0] = r0
+        rewards_out[1] = r1
+        d = bool(done)
+        dones_out[0] = d
+        dones_out[1] = d
+        return d, bool(timeout), int(winner), int(ep_ticks), int(ticks)
 
     def send_quit(self):
         try:
@@ -309,8 +323,14 @@ class VectorEnv:
         self.listener.close()
         self.listener = None
 
+        w_count = len(self.workers)
+        self._scalars = np.empty((w_count, self.num_agents, self.num_scalars), dtype=np.float32)
+        self._grids = np.empty((w_count, self.num_agents, self.grid_cells), dtype=np.uint8)
+        self._rewards = np.empty((w_count, self.num_agents), dtype=np.float32)
+        self._dones = np.empty((w_count, self.num_agents), dtype=bool)
+
         # Первый шаг: получаем стартовые наблюдения (эпизоды уже сброшены в C++)
-        zeros = np.zeros((len(self.workers), self.num_agents, self.num_heads), dtype=np.int32)
+        zeros = np.zeros((w_count, self.num_agents, self.num_heads), dtype=np.int32)
         scalars, grids, _rewards, _dones = self._send_and_receive(zeros)
         self.last_obs = (scalars, grids)
 
@@ -318,31 +338,28 @@ class VectorEnv:
         for w, a in zip(self.workers, actions):
             w.send_actions(a)
 
-        scalars = np.empty((len(self.workers), self.num_agents, self.num_scalars), dtype=np.float32)
-        grids = np.empty((len(self.workers), self.num_agents, self.grid_cells), dtype=np.uint8)
-        rewards = np.empty((len(self.workers), self.num_agents), dtype=np.float32)
-        dones = np.empty((len(self.workers), self.num_agents), dtype=bool)
+        scalars = self._scalars
+        grids = self._grids
+        rewards = self._rewards
+        dones = self._dones
 
         for i, w in enumerate(self.workers):
             try:
-                s, g, r, d, info = w.recv_step()
+                done, timeout, winner, ep_ticks, ticks = w.recv_step_into(
+                    scalars[i], grids[i], rewards[i], dones[i])
             except (ConnectionError, RuntimeError) as e:
                 tail = w.log_tail()
                 raise RuntimeError("воркер %d упал: %s\n--- лог ---\n%s" % (i, e, tail))
-            scalars[i] = s
-            grids[i] = g
-            rewards[i] = r
-            dones[i] = d
-            self.total_ticks += info["ticks"]
+            self.total_ticks += ticks
             self.decisions += 1
-            if info["done"]:
+            if done:
                 self.episodes += 1
-                if info["timeout"]:
+                if timeout:
                     self.episode_timeouts += 1
-                    self.recent_episodes.append(("timeout", info["episode_ticks"]))
-                elif info["winner"] >= 0:
-                    self.episode_wins[info["winner"]] += 1
-                    self.recent_episodes.append(("win", info["episode_ticks"]))
+                    self.recent_episodes.append(("timeout", ep_ticks))
+                elif winner >= 0:
+                    self.episode_wins[winner] += 1
+                    self.recent_episodes.append(("win", ep_ticks))
                 else:
                     self.episode_draws += 1
                     # Ничья (оба замерзли/умерли одновременно) не должна быть
@@ -350,7 +367,7 @@ class VectorEnv:
                     # ничего не потеряв. Штраф симметричный, как у таймаута.
                     if self.args.draw_penalty > 0.0:
                         rewards[i] -= np.float32(self.args.draw_penalty)
-                    self.recent_episodes.append(("draw", info["episode_ticks"]))
+                    self.recent_episodes.append(("draw", ep_ticks))
         return scalars, grids, rewards, dones
 
     def step(self, actions):
@@ -384,6 +401,33 @@ class VectorEnv:
         self.workers = []
 
 
+def _sample_heads(out_np, head_slices, rng):
+    """Быстрое сэмплирование по головам без паддинга до maxw=36."""
+    batch = out_np.shape[0]
+    nheads = len(head_slices)
+    actions = np.empty((batch, nheads), dtype=np.int32)
+    logp = np.zeros(batch, dtype=np.float32)
+    u_all = rng.random((batch, nheads), dtype=np.float32)
+    rows = np.arange(batch)
+    for i, (a, b) in enumerate(head_slices):
+        w = b - a
+        if w == 2:
+            diff = np.clip(out_np[:, a] - out_np[:, a + 1], -30.0, 30.0)
+            p1 = 1.0 / (1.0 + np.exp(diff))
+            act = (u_all[:, i] < p1).astype(np.int32)
+            picked = np.where(act == 1, p1, 1.0 - p1)
+        else:
+            lg = out_np[:, a:b]
+            lg = lg - lg.max(axis=1, keepdims=True)
+            probs = np.exp(lg)
+            probs /= probs.sum(axis=1, keepdims=True)
+            act = np.minimum((np.cumsum(probs, axis=1) < u_all[:, i : i + 1]).sum(axis=1), w - 1).astype(np.int32)
+            picked = probs[rows, act]
+        actions[:, i] = act
+        logp += np.log(picked + 1e-8)
+    return actions, logp
+
+
 # ---------------------------------------------------------------------------
 # Модель: общая политика на двоих
 # ---------------------------------------------------------------------------
@@ -410,49 +454,22 @@ class SumoPolicy(nn.Module):
         self._head_slices = None
 
     def refresh_fast(self):
-        """Собирает трассированный инференс.
-
-        В обычном forward 10 отдельных вызовов linear (6 голов + value + 3 слоя),
-        и на батче 16 почти всё время уходит на накладные расходы диспетчера
-        torch, а не на сами умножения. Здесь все головы и value склеены в один
-        матмул, а весь forward трассируется в один граф.
-        """
-        try:
-            grid_inputs = self.fc_grid[0].weight.shape[1]
-            num_scalars = self.fc_scalars[0].weight.shape[1]
-            w_out = torch.cat([h.weight.detach() for h in self.heads] + [self.value.weight.detach()], dim=0)
-            b_out = torch.cat([h.bias.detach() for h in self.heads] + [self.value.bias.detach()], dim=0)
-
-            class _Fused(nn.Module):
-                def __init__(m):
-                    super().__init__()
-                    m.fc_g = self.fc_grid[0]
-                    m.fc_s = self.fc_scalars[0]
-                    m.tr = self.trunk[0]
-                    m.register_buffer("w_out", w_out.clone())
-                    m.register_buffer("b_out", b_out.clone())
-
-                def forward(m, grid_bits, scalars):
-                    h = torch.relu(m.fc_g(grid_bits))
-                    s = torch.relu(m.fc_s(scalars))
-                    t = torch.relu(m.tr(torch.cat([h, s], dim=1)))
-                    return t @ m.w_out.T + m.b_out
-
-            fused = _Fused().eval()
-            with torch.no_grad():
-                traced = torch.jit.trace(
-                    fused,
-                    (torch.zeros(1, grid_inputs, dtype=torch.float32),
-                     torch.zeros(1, num_scalars, dtype=torch.float32)))
-            self._fast = torch.jit.freeze(traced)
+        """Склеивает все головы и value в один матмул без дорогого jit.trace."""
+        with torch.no_grad():
+            w_g = self.fc_grid[0].weight.detach().t().contiguous()
+            b_g = self.fc_grid[0].bias.detach().contiguous()
+            w_s = self.fc_scalars[0].weight.detach().t().contiguous()
+            b_s = self.fc_scalars[0].bias.detach().contiguous()
+            w_tr = self.trunk[0].weight.detach().t().contiguous()
+            b_tr = self.trunk[0].bias.detach().contiguous()
+            w_out = torch.cat([h.weight.detach() for h in self.heads] + [self.value.weight.detach()], dim=0).t().contiguous()
+            b_out = torch.cat([h.bias.detach() for h in self.heads] + [self.value.bias.detach()], dim=0).contiguous()
+            self._fast = (w_g, b_g, w_s, b_s, w_tr, b_tr, w_out, b_out)
             slices, start = [], 0
             for n in self.head_sizes:
                 slices.append((start, start + n))
                 start += n
             self._head_slices = slices
-        except Exception as exc:  # noqa: BLE001
-            print("[!] быстрый инференс не собрался (%s) — работаю обычным путём" % exc)
-            self._fast = None
 
     def encode(self, scalars, grid_bits):
         return self.trunk(torch.cat([self.fc_grid(grid_bits), self.fc_scalars(scalars)], dim=1))
@@ -465,11 +482,14 @@ class SumoPolicy(nn.Module):
 
     @torch.no_grad()
     def act_numpy(self, scalars, grid_bits, rng):
-        """Быстрое сэмплирование: сеть на torch, выбор действий одной пачкой numpy."""
+        """Быстрое сэмплирование: сеть на torch (4 addmm), выбор действий одной пачкой numpy."""
         if self._fast is not None:
+            w_g, b_g, w_s, b_s, w_tr, b_tr, w_out, b_out = self._fast
             with torch.inference_mode():
-                out = self._fast(grid_bits, scalars)
-            out_np = out.numpy()
+                h = torch.relu(torch.addmm(b_g, grid_bits, w_g))
+                s = torch.relu(torch.addmm(b_s, scalars, w_s))
+                t = torch.relu(torch.addmm(b_tr, torch.cat((h, s), dim=1), w_tr))
+                out_np = torch.addmm(b_out, t, w_out).numpy()
         else:
             logits, value = self.forward(scalars, grid_bits)
             out_np = torch.cat(list(logits) + [value.unsqueeze(1)], dim=1).cpu().numpy()
@@ -482,27 +502,7 @@ class SumoPolicy(nn.Module):
                 start += n
             self._head_slices = slices
 
-        # Раньше здесь было ~48 отдельных numpy-операций на шаг (6 голов × 8),
-        # и это стоило дороже самого forward. Теперь всё одной пачкой.
-        nheads = len(self._head_slices)
-        widths = [b - a for a, b in self._head_slices]
-        maxw = max(widths)
-
-        logits3 = np.full((batch, nheads, maxw), -1e9, dtype=np.float32)
-        for i, (a, b) in enumerate(self._head_slices):
-            logits3[:, i, : b - a] = out_np[:, a:b]
-        logits3 -= logits3.max(axis=2, keepdims=True)
-        probs = np.exp(logits3)
-        probs /= probs.sum(axis=2, keepdims=True)
-
-        u = rng.random((batch, nheads, 1)).astype(np.float32)
-        actions3 = np.minimum((np.cumsum(probs, axis=2) < u).sum(axis=2), maxw - 1)
-        for i, w in enumerate(widths):
-            np.minimum(actions3[:, i], w - 1, out=actions3[:, i])
-
-        actions = actions3.astype(np.int32)
-        picked = np.take_along_axis(probs, actions[:, :, None], axis=2)[:, :, 0]
-        logp = np.log(picked + 1e-8).sum(axis=1).astype(np.float32)
+        actions, logp = _sample_heads(out_np, self._head_slices, rng)
         value_np = out_np[:, -1].astype(np.float32)
         entropy = None
         return actions, logp, value_np, entropy
@@ -559,49 +559,22 @@ class SumoPolicyMem(SumoPolicy):
         self._head_slices = None
 
     def refresh_fast(self):
-        """Трассированный инференс с памятью: GRU + все головы одним матмулом."""
-        try:
-            grid_inputs = self.fc_grid[0].weight.shape[1]
-            num_scalars = self.fc_scalars[0].weight.shape[1]
-            w_out = torch.cat([h.weight.detach() for h in self.heads] + [self.value.weight.detach()], dim=0)
-            b_out = torch.cat([h.bias.detach() for h in self.heads] + [self.value.bias.detach()], dim=0)
-
-            class _FusedMem(nn.Module):
-                def __init__(m):
-                    super().__init__()
-                    m.fc_g = self.fc_grid[0]
-                    m.fc_s = self.fc_scalars[0]
-                    m.tr = self.trunk[0]
-                    m.gru = self.gru
-                    m.register_buffer("w_out", w_out.clone())
-                    m.register_buffer("b_out", b_out.clone())
-
-                def forward(m, grid_bits, scalars, h_short, h_long):
-                    g = torch.relu(m.fc_g(grid_bits))
-                    s = torch.relu(m.fc_s(scalars))
-                    if self.use_long:
-                        t = torch.relu(m.tr(torch.cat([g, s, h_long], dim=1)))
-                    else:
-                        t = torch.relu(m.tr(torch.cat([g, s], dim=1)))
-                    h = m.gru(t, h_short)
-                    return h, (t + h) @ m.w_out.T + m.b_out
-
-            fused = _FusedMem().eval()
-            H = self.hidden
-            with torch.no_grad():
-                traced = torch.jit.trace(
-                    fused,
-                    (torch.zeros(1, grid_inputs), torch.zeros(1, num_scalars),
-                     torch.zeros(1, H), torch.zeros(1, H)))
-            self._fast_mem = torch.jit.freeze(traced)
+        """Склеивает все головы и value в один матмул без дорогого jit.trace."""
+        with torch.no_grad():
+            w_g = self.fc_grid[0].weight.detach().t().contiguous()
+            b_g = self.fc_grid[0].bias.detach().contiguous()
+            w_s = self.fc_scalars[0].weight.detach().t().contiguous()
+            b_s = self.fc_scalars[0].bias.detach().contiguous()
+            w_tr = self.trunk[0].weight.detach().t().contiguous()
+            b_tr = self.trunk[0].bias.detach().contiguous()
+            w_out = torch.cat([h.weight.detach() for h in self.heads] + [self.value.weight.detach()], dim=0).t().contiguous()
+            b_out = torch.cat([h.bias.detach() for h in self.heads] + [self.value.bias.detach()], dim=0).contiguous()
+            self._fast_mem = (w_g, b_g, w_s, b_s, w_tr, b_tr, w_out, b_out)
             slices, start = [], 0
             for n in self.head_sizes:
                 slices.append((start, start + n))
                 start += n
             self._head_slices = slices
-        except Exception as exc:  # noqa: BLE001
-            print("[!] быстрый инференс с памятью не собрался (%s)" % exc)
-            self._fast_mem = None
 
     def init_state(self, batch, device):
         z = torch.zeros(batch, self.hidden, device=device)
@@ -625,30 +598,13 @@ class SumoPolicyMem(SumoPolicy):
 
     def _sample(self, out_np, rng):
         """Общее сэмплирование по матрице [batch, sum(heads)+1]."""
-        batch = out_np.shape[0]
         if self._head_slices is None:
             slices, start = [], 0
             for n in self.head_sizes:
                 slices.append((start, start + n))
                 start += n
             self._head_slices = slices
-        nheads = len(self._head_slices)
-        widths = [b - a for a, b in self._head_slices]
-        maxw = max(widths)
-        logits3 = np.full((batch, nheads, maxw), -1e9, dtype=np.float32)
-        for i, (a, b) in enumerate(self._head_slices):
-            logits3[:, i, : b - a] = out_np[:, a:b]
-        logits3 -= logits3.max(axis=2, keepdims=True)
-        probs = np.exp(logits3)
-        probs /= probs.sum(axis=2, keepdims=True)
-        u = rng.random((batch, nheads, 1)).astype(np.float32)
-        acts = np.minimum((np.cumsum(probs, axis=2) < u).sum(axis=2), maxw - 1)
-        for i, w in enumerate(widths):
-            np.minimum(acts[:, i], w - 1, out=acts[:, i])
-        actions = acts.astype(np.int32)
-        picked = np.take_along_axis(probs, actions[:, :, None], axis=2)[:, :, 0]
-        logp = np.log(picked + 1e-8).sum(axis=1).astype(np.float32)
-        return actions, logp
+        return _sample_heads(out_np, self._head_slices, rng)
 
     def act_mem(self, scalars_np, grid_np, h_short_np, h_long_np, rng):
         s = torch.from_numpy(scalars_np)
@@ -656,8 +612,16 @@ class SumoPolicyMem(SumoPolicy):
         hs = torch.from_numpy(h_short_np)
         hl = torch.from_numpy(h_long_np)
         if getattr(self, "_fast_mem", None) is not None:
+            w_g, b_g, w_s, b_s, w_tr, b_tr, w_out, b_out = self._fast_mem
             with torch.inference_mode():
-                h_new, out_t = self._fast_mem(g, s, hs, hl)
+                g_h = torch.relu(torch.addmm(b_g, g, w_g))
+                s_h = torch.relu(torch.addmm(b_s, s, w_s))
+                if self.use_long:
+                    t = torch.relu(torch.addmm(b_tr, torch.cat((g_h, s_h, hl), dim=1), w_tr))
+                else:
+                    t = torch.relu(torch.addmm(b_tr, torch.cat((g_h, s_h), dim=1), w_tr))
+                h_new = self.gru(t, hs)
+                out_t = torch.addmm(b_out, t + h_new, w_out)
             out = out_t.numpy()
             h_new_np = h_new.numpy()
         else:
@@ -766,30 +730,39 @@ class PPO:
         returns = batch["returns"]
 
         n = scalars_np.shape[0]
-        idx = np.arange(n)
         totals = {"policy_loss": 0.0, "value_loss": 0.0, "entropy": 0.0, "kl": 0.0, "clipfrac": 0.0}
         updates = 0
+
+        # Конвертируем весь батч один раз до цикла по эпохам (вместо 4× повторной
+        # конвертации grids_to_bits и копирования на каждом минибатче).
+        scalars_t = torch.from_numpy(np.ascontiguousarray(scalars_np)).to(self.device)
+        grids_t = torch.from_numpy(grids_to_bits(grids_np)).to(self.device)
+        actions_t = torch.from_numpy(actions.astype(np.int64, copy=False)).to(self.device)
+        old_lp_t = torch.from_numpy(np.ascontiguousarray(old_logp)).to(self.device)
+        adv_t = torch.from_numpy(np.ascontiguousarray(advantages)).to(self.device)
+        ret_t = torch.from_numpy(np.ascontiguousarray(returns)).to(self.device)
+        if self.use_memory:
+            hs_t = torch.from_numpy(np.ascontiguousarray(batch["h_short"])).to(self.device)
+            hl_t = torch.from_numpy(np.ascontiguousarray(batch["h_long"])).to(self.device)
 
         # На обновлении выгодно много потоков, на инференсе — один.
         torch.set_num_threads(args.update_threads)
         try:
             for _epoch in range(args.epochs):
-                np.random.shuffle(idx)
+                perm = torch.randperm(n, device=self.device)
                 for start in range(0, n, args.minibatch):
-                    mb = idx[start:start + args.minibatch]
-                    if len(mb) < 2:
+                    mb = perm[start:start + args.minibatch]
+                    if mb.numel() < 2:
                         continue
-                    s = torch.from_numpy(scalars_np[mb].copy()).to(self.device)
-                    g = torch.from_numpy(grids_to_bits(grids_np[mb])).to(self.device)
-                    a = torch.from_numpy(actions[mb].astype(np.int64)).to(self.device)
-                    old_lp = torch.from_numpy(old_logp[mb].copy()).to(self.device)
-                    adv = torch.from_numpy(advantages[mb].copy()).to(self.device)
-                    ret = torch.from_numpy(returns[mb].copy()).to(self.device)
+                    s = scalars_t[mb]
+                    g = grids_t[mb]
+                    a = actions_t[mb]
+                    old_lp = old_lp_t[mb]
+                    adv = adv_t[mb]
+                    ret = ret_t[mb]
 
                     if self.use_memory:
-                        hs_mb = torch.from_numpy(batch["h_short"][mb].copy()).to(self.device)
-                        hl_mb = torch.from_numpy(batch["h_long"][mb].copy()).to(self.device)
-                        logp, value, entropy = self.model.evaluate_mem(s, g, a, hs_mb, hl_mb)
+                        logp, value, entropy = self.model.evaluate_mem(s, g, a, hs_t[mb], hl_t[mb])
                     else:
                         logp, value, entropy = self.model.evaluate(s, g, a)
                     ratio = torch.exp(logp - old_lp)
@@ -1055,6 +1028,7 @@ def main():
                 for idx in range(min(len(opponents), len(resume_league))):
                     try:
                         opponents[idx].load_state_dict(resume_league[idx])
+                        opponents[idx].refresh_fast()
                         restored += 1
                     except Exception as exc:  # noqa: BLE001
                         print("[!] снимок лиги #%d не восстановлен: %s" % (idx, exc))
@@ -1140,6 +1114,20 @@ def main():
         except (ValueError, OSError):
             pass
 
+        T = args.rollout
+        W = num_workers
+        buf_scalars = np.empty((T, W, env.num_scalars), dtype=np.float32)
+        buf_grids = np.empty((T, W, env.grid_cells), dtype=np.uint8)
+        buf_actions = np.empty((T, W, env.num_heads), dtype=np.int32)
+        buf_logp = np.empty((T, W), dtype=np.float32)
+        buf_values = np.empty((T, W), dtype=np.float32)
+        buf_rewards = np.empty((T, W), dtype=np.float32)
+        buf_dones = np.empty((T, W), dtype=bool)
+        if use_mem:
+            buf_hs = np.empty((T, W, ppo.model.hidden), dtype=np.float32)
+            buf_hl = np.empty((T, W, ppo.model.hidden), dtype=np.float32)
+        actions_env = np.empty((W, 2, env.num_heads), dtype=np.int32)
+
         while not args.eval_only:
             if deadline is not None:
                 if time.time() >= deadline:
@@ -1158,15 +1146,7 @@ def main():
                 except OSError:
                     pass
             iteration += 1
-            buf_scalars = []
-            buf_grids = []
-            buf_actions = []
-            buf_logp = []
-            buf_values = []
-            buf_rewards = []
-            buf_hs = []
-            buf_hl = []
-            buf_dones = []
+            t_roll_start = time.perf_counter()
 
             # выбираем соперника на эту итерацию
             if args.opponent == "fixed" and opponents:
@@ -1181,43 +1161,58 @@ def main():
             if ghost_model is not None and rng.random() < args.ghost_mix:
                 opp_model = ghost_model
 
-            for _t in range(args.rollout):
+            same_model = (not use_mem) and (args.opponent == "mirror" or opp_model is ppo.model)
+
+            for _t in range(T):
                 # Агент 0 — ученик, агент 1 — противник.
-                s0 = obs_scalars[:, 0, :].reshape(num_workers, -1)
-                g0 = obs_grids[:, 0, :].reshape(num_workers, -1)
-                s1 = obs_scalars[:, 1, :].reshape(num_workers, -1)
-                g1 = obs_grids[:, 1, :].reshape(num_workers, -1)
+                # Сначала сохраняем текущие наблюдения агента 0 в буфер роллаута
+                # (env.step перезапишет obs_scalars/obs_grids на месте).
+                buf_scalars[_t] = obs_scalars[:, 0, :]
+                buf_grids[_t] = obs_grids[:, 0, :]
 
-                if use_mem:
-                    a0, lp0, v0, hs_new, hl_new = ppo.model.act_mem(
-                        s0.copy(), grids_to_bits(g0), mem_hs, mem_hl, rng)
-                    buf_hs.append(mem_hs.copy())
-                    buf_hl.append(mem_hl.copy())
+                if same_model:
+                    # Один общий прогон нейросети на батче 2*W вместо двух мелких.
+                    s_both = obs_scalars.reshape(W * 2, env.num_scalars)
+                    g_both = obs_grids.reshape(W * 2, env.grid_cells)
+                    a_both, lp_both, v_both, _ent = ppo.model.act_numpy(
+                        torch.from_numpy(s_both), torch.from_numpy(grids_to_bits(g_both)), rng)
+                    a0 = a_both[0::2]
+                    a1 = a_both[1::2]
+                    lp0 = lp_both[0::2]
+                    v0 = v_both[0::2]
                 else:
-                    a0, lp0, v0, _ent = ppo.model.act_numpy(
-                        torch.from_numpy(s0.copy()), torch.from_numpy(grids_to_bits(g0)), rng)
+                    s0 = buf_scalars[_t]
+                    g0 = buf_grids[_t]
+                    s1 = np.ascontiguousarray(obs_scalars[:, 1, :])
+                    g1 = obs_grids[:, 1, :]
 
-                if args.opponent == "mirror":
                     if use_mem:
-                        a1, _, _, _, _ = ppo.model.act_mem(
-                            s1.copy(), grids_to_bits(g1), mem_hs, mem_hl, rng)
+                        buf_hs[_t] = mem_hs
+                        buf_hl[_t] = mem_hl
+                        a0, lp0, v0, hs_new, hl_new = ppo.model.act_mem(
+                            s0, grids_to_bits(g0), mem_hs, mem_hl, rng)
                     else:
-                        a1, _, _, _ = ppo.model.act_numpy(
-                            torch.from_numpy(s1.copy()), torch.from_numpy(grids_to_bits(g1)), rng)
-                elif args.opponent in ("frozen", "ghost") and opp_model is not None:
-                    if getattr(opp_model, "use_memory", False):
-                        # Снимки лиги наследуют класс ученика; им память не нужна —
-                        # играют от нулевого состояния.
-                        z1 = np.zeros((num_workers, opp_model.hidden), dtype=np.float32)
-                        a1, _, _, _, _ = opp_model.act_mem(
-                            s1.copy(), grids_to_bits(g1), z1, z1, rng)
-                    else:
-                        a1, _, _, _ = opp_model.act_numpy(
-                            torch.from_numpy(s1.copy()), torch.from_numpy(grids_to_bits(g1)), rng)
-                else:
-                    a1 = np.stack([rng.integers(0, n, size=num_workers) for n in head_sizes], axis=1).astype(np.int32)
+                        a0, lp0, v0, _ent = ppo.model.act_numpy(
+                            torch.from_numpy(s0), torch.from_numpy(grids_to_bits(g0)), rng)
 
-                actions_env = np.stack([a0, a1], axis=1)  # [W, 2, heads]
+                    if args.opponent == "mirror":
+                        a1, _, _, _, _ = ppo.model.act_mem(
+                            s1, grids_to_bits(g1), mem_hs, mem_hl, rng)
+                    elif args.opponent in ("frozen", "ghost", "fixed") and opp_model is not None:
+                        if getattr(opp_model, "use_memory", False):
+                            # Снимки лиги наследуют класс ученика; им память не нужна —
+                            # играют от нулевого состояния.
+                            z1 = np.zeros((W, opp_model.hidden), dtype=np.float32)
+                            a1, _, _, _, _ = opp_model.act_mem(
+                                s1, grids_to_bits(g1), z1, z1, rng)
+                        else:
+                            a1, _, _, _ = opp_model.act_numpy(
+                                torch.from_numpy(s1), torch.from_numpy(grids_to_bits(g1)), rng)
+                    else:
+                        a1 = np.stack([rng.integers(0, n, size=W) for n in head_sizes], axis=1).astype(np.int32)
+
+                actions_env[:, 0, :] = a0
+                actions_env[:, 1, :] = a1
                 (obs_scalars, obs_grids), rewards, dones = env.step(actions_env)
 
                 if use_mem:
@@ -1229,66 +1224,64 @@ def main():
                     if done0.any():
                         mem_hs[done0] = 0.0
 
-                buf_scalars.append(s0)
-                buf_grids.append(g0)
-                buf_actions.append(a0)
-                buf_logp.append(lp0)
-                buf_values.append(v0)
-                buf_rewards.append(rewards[:, 0])
-                buf_dones.append(dones[:, 0])
+                buf_actions[_t] = a0
+                buf_logp[_t] = lp0
+                buf_values[_t] = v0
+                buf_rewards[_t] = rewards[:, 0]
+                buf_dones[_t] = dones[:, 0]
 
                 decisions_done += 1
 
             # значения для бутстрапа: только агент 0 (ученик)
-            s_last = obs_scalars[:, 0, :].reshape(num_workers, -1)
-            g_last = obs_grids[:, 0, :].reshape(num_workers, -1)
+            s_last = np.ascontiguousarray(obs_scalars[:, 0, :])
+            g_last = obs_grids[:, 0, :]
             if use_mem:
                 with torch.no_grad():
                     _lg, last_value, _h = ppo.model.forward_mem(
-                        torch.from_numpy(s_last.copy()),
+                        torch.from_numpy(s_last),
                         torch.from_numpy(grids_to_bits(g_last)),
                         torch.from_numpy(mem_hs),
                         torch.from_numpy(mem_hl))
             else:
                 with torch.no_grad():
                     _logits, last_value = ppo.model(
-                        torch.from_numpy(s_last.copy()),
+                        torch.from_numpy(s_last),
                         torch.from_numpy(grids_to_bits(g_last)))
             last_value = last_value.cpu().numpy().astype(np.float32)
 
-            T = len(buf_scalars)
-            W = num_workers
-
-            rewards = np.stack(buf_rewards).reshape(T, W, 1)
-            dones = np.stack(buf_dones).reshape(T, W, 1)
-            values = np.stack(buf_values).reshape(T, W, 1)
-            advantages, returns = compute_gae(rewards, dones, values, last_value.reshape(W, 1),
+            rewards_3d = buf_rewards.reshape(T, W, 1)
+            dones_3d = buf_dones.reshape(T, W, 1)
+            values_3d = buf_values.reshape(T, W, 1)
+            advantages, returns = compute_gae(rewards_3d, dones_3d, values_3d, last_value.reshape(W, 1),
                                               args.gamma, args.lam)
 
             batch = {
-                "scalars": np.concatenate(buf_scalars, axis=0),
-                "grids": np.concatenate(buf_grids, axis=0),
-                "actions": np.concatenate(buf_actions, axis=0),
-                "logp": np.concatenate(buf_logp, axis=0),
-                "values": values.reshape(-1),
+                "scalars": buf_scalars.reshape(T * W, env.num_scalars),
+                "grids": buf_grids.reshape(T * W, env.grid_cells),
+                "actions": buf_actions.reshape(T * W, env.num_heads),
+                "logp": buf_logp.reshape(-1),
+                "values": values_3d.reshape(-1),
                 "advantages": advantages.reshape(-1),
                 "returns": returns.reshape(-1),
             }
             if use_mem:
-                batch["h_short"] = np.concatenate(buf_hs, axis=0)
-                batch["h_long"] = np.concatenate(buf_hl, axis=0)
+                batch["h_short"] = buf_hs.reshape(T * W, ppo.model.hidden)
+                batch["h_long"] = buf_hl.reshape(T * W, ppo.model.hidden)
             adv = batch["advantages"]
             batch["advantages"] = (adv - adv.mean()) / (adv.std() + 1e-8)
 
+            t_upd_start = time.perf_counter()
+            roll_sec = t_upd_start - t_roll_start
             metrics = ppo.update(batch)
-            # Веса изменились — пересобираем трассированный инференс.
+            upd_sec = time.perf_counter() - t_upd_start
+            # Веса изменились — обновляем склеенные матрицы инференса.
             if iteration % args.refresh_fast_every == 0:
                 ppo.model.refresh_fast()
 
             # ------- лог -------
             now = time.time()
             stats = env.stats()
-            episode_rewards = rewards.sum(axis=0).mean()
+            episode_rewards = rewards_3d.sum(axis=0).mean()
             new_wins = env.episode_wins[0] - wins0_prev
             new_eps = env.episodes - episodes_prev
             wins0_prev = env.episode_wins[0]
@@ -1300,9 +1293,10 @@ def main():
                 window_time = max(now - last_log_time, 1e-6)
                 tick_rate = env.total_ticks / max(elapsed, 1e-6)
                 print(
-                    "итер %4d | решений %8d | %.0f реш/с | %.0f тик/с (%.0fx) | эпизодов %5d (таймаут %4d, ничьих %4d) | "
+                    "итер %4d | решений %8d | %.0f реш/с | %.0f тик/с (%.0fx) | roll %.2fs upd %.2fs | эпизодов %5d (таймаут %4d, ничьих %4d) | "
                     "WR %.2f | ср.длина %5.1f | R %.2f | pi %.4f | v %.4f | H %.3f | KL %.4f" %
                     (iteration, decisions_done, window_decisions / window_time, tick_rate, tick_rate / 50.0,
+                     roll_sec, upd_sec,
                      stats["episodes"], stats["timeouts"], stats["draws"], winrate, stats["avg_len"],
                      episode_rewards, metrics["policy_loss"], metrics["value_loss"],
                      metrics["entropy"], metrics["kl"])
@@ -1314,6 +1308,7 @@ def main():
             if args.opponent != "fixed" and opponents and iteration % args.opponent_update == 0:
                 slot = (iteration // max(1, args.opponent_update)) % len(opponents)
                 opponents[slot].load_state_dict(ppo.model.state_dict())
+                opponents[slot].refresh_fast()
                 print("снимок противника #%d обновлён (итер %d)" % (slot, iteration))
 
             if iteration % args.save_every == 0:
