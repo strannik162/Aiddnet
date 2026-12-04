@@ -883,7 +883,7 @@ def parse_args():
     p.add_argument("--device", default="cpu")
     p.add_argument("--update-threads", type=int, default=4)
     p.add_argument("--inf-threads", type=int, default=1, help="число потоков torch (intra-op) на инференсе в роллауте")
-    p.add_argument("--parallel-opp", type=int, default=1, help="1 = считать действия ученика и соперника параллельно в 2 потока")
+    p.add_argument("--parallel-opp", type=int, default=0, help="1 = считать действия ученика и соперника параллельно в 2 потока")
 
     p.add_argument("--checkpoint-dir", default=os.path.join(here, "checkpoints"))
     p.add_argument("--log-dir", default=os.path.join(here, "logs"))
