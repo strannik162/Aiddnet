@@ -15,17 +15,16 @@ sys.path.insert(0, HERE)
 import train as T  # noqa: E402
 
 MODELS = [
-    ("8.45M_night", r"D:\MovedFromC\scratch\ddnet_old_models_2026-11-04\checkpoints\ppo_sumo_night_8450k.pt"),
-    ("8.94M_17-36", r"D:\MovedFromC\scratch\ddnet\models\2026-11-04_17-36\ppo_sumo.pt"),
-    ("11.03M_10-31", r"D:\MovedFromC\scratch\ddnet\models\2026-10-31_10-17\ppo_sumo.pt"),
+    ("22.78M_stage1_89k", r"D:\MovedFromC\scratch\ddnet\models\stage1_89000.pt"),
     ("8.75M_13-36", r"D:\MovedFromC\scratch\ddnet\models\2026-11-04_13-36\ppo_sumo.pt"),
+    ("8.45M_night", r"D:\MovedFromC\scratch\ddnet_old_models_2026-11-04\checkpoints\ppo_sumo_night_8450k.pt"),
+    ("9.99M_mem", r"D:\MovedFromC\scratch\ddnet\models\2026-12-02_20-10\ppo_sumo.pt"),
     ("8.50M_13-10", r"D:\MovedFromC\scratch\ddnet\models\2026-11-04_13-10\ppo_sumo.pt"),
+    ("8.94M_17-36", r"D:\MovedFromC\scratch\ddnet\models\2026-11-04_17-36\ppo_sumo.pt"),
     ("8.46M_12-46", r"D:\MovedFromC\scratch\ddnet\models\2026-11-04_12-46\ppo_sumo.pt"),
     ("15.36M_60k", r"D:\MovedFromC\scratch\ddnet\models\2026-12-01_18-10\ppo_sumo.pt"),
     ("13.98M_control", r"D:\MovedFromC\scratch\ddnet\models\2026-12-03_23-11_controlled\ppo_sumo.pt"),
-    ("9.99M_mem", r"D:\MovedFromC\scratch\ddnet\models\2026-12-02_20-10\ppo_sumo.pt"),
-    ("8.93M_mem", r"D:\MovedFromC\scratch\ddnet_old_models_2026-11-04\checkpoints\ppo_sumo_mem_34k.pt"),
-    ("5.12M_23-05", r"D:\MovedFromC\scratch\ddnet\models\2026-11-04_23-05\ppo_sumo.pt"),
+    ("11.03M_10-31", r"D:\MovedFromC\scratch\ddnet\models\2026-10-31_10-17\ppo_sumo.pt"),
 ]
 
 

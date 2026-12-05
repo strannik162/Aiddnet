@@ -1,0 +1,17 @@
+# Ultra defensive: очень дорогая смерть
+win_reward=3.0
+lose_penalty=8.0
+timeout_penalty=2.5
+draw_penalty=2.0
+kill_bonus=0.1
+shaping=0.05
+hit_reward=0.005
+max_hit_rewards=2
+hook_reward=0.0003
+time_penalty=0.002
+overcommit_reward=0.0
+action_cost=0.0
+hook_miss_penalty=0.0
+fire_miss_penalty=0.0
+danger_weight=0.2
+freeze_grace_ticks=0

@@ -1,0 +1,17 @@
+# High shaping: плотная подсказка
+win_reward=3.0
+lose_penalty=5.0
+timeout_penalty=1.5
+draw_penalty=1.2
+kill_bonus=0.2
+shaping=0.5
+hit_reward=0.04
+max_hit_rewards=10
+hook_reward=0.002
+time_penalty=0.001
+overcommit_reward=0.0
+action_cost=0.0
+hook_miss_penalty=0.0
+fire_miss_penalty=0.0
+danger_weight=0.05
+freeze_grace_ticks=0

@@ -17,6 +17,7 @@ DDNet AI Sumo — обучение PPO.
 """
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import os
 import signal
 import socket
@@ -787,7 +788,7 @@ class PPO:
                     totals["clipfrac"] += clipfrac
                     updates += 1
         finally:
-            torch.set_num_threads(1)
+            torch.set_num_threads(args.inf_threads)
 
         updates = max(updates, 1)
         return {k: v / updates for k, v in totals.items()}
@@ -859,6 +860,8 @@ def parse_args():
                    help="файл «тени» игрока для --opponent ghost")
     p.add_argument("--ghost-mix", type=float, default=0.5,
                    help="доля итераций против тени; остальные — против лиги снимков")
+    p.add_argument("--ghost-every", type=int, default=0,
+                   help="в fixed-режиме каждую N-ю итерацию играть против тени (0 = выключено)")
     p.add_argument("--opponent-update", type=int, default=40, help="как часто обновлять снимок противника (итераций)")
     p.add_argument("--league-size", type=int, default=3, help="сколько снимков держать в лиге противников")
     p.add_argument("--random-spawn", type=int, default=1)
@@ -881,6 +884,8 @@ def parse_args():
     p.add_argument("--max-grad-norm", type=float, default=0.5)
     p.add_argument("--device", default="cpu")
     p.add_argument("--update-threads", type=int, default=4)
+    p.add_argument("--inf-threads", type=int, default=1, help="число потоков torch (intra-op) на инференсе в роллауте")
+    p.add_argument("--parallel-opp", type=int, default=1, help="1 = считать действия ученика и соперника параллельно в 2 потока")
 
     p.add_argument("--checkpoint-dir", default=os.path.join(here, "checkpoints"))
     p.add_argument("--log-dir", default=os.path.join(here, "logs"))
@@ -934,12 +939,13 @@ def main():
     torch.manual_seed(args.seed)
     np.random.seed(args.seed)
     try:
-        torch.set_num_threads(1)
+        torch.set_num_threads(args.inf_threads)
         torch.set_num_interop_threads(1)
     except RuntimeError:
         pass
     device = torch.device(args.device)
     rng = np.random.default_rng(args.seed)
+    rng_opp = np.random.default_rng(args.seed + 1000003)
 
     env = VectorEnv(args)
     try:
@@ -1083,6 +1089,23 @@ def main():
                     except Exception as exc:  # noqa: BLE001
                         print("[!] не загрузил соперника %s: %s" % (path, exc))
                 print("противник: список из %d моделей + self каждую 11-ю итерацию" % len(opponents))
+                if args.ghost_every > 0:
+                    if os.path.isfile(args.ghost_file):
+                        try:
+                            payload = torch.load(args.ghost_file, map_location=device, weights_only=False)
+                            ghost_model = SumoPolicy(int(payload.get("num_scalars", env.num_scalars)),
+                                                     list(payload.get("head_sizes", env.head_sizes)),
+                                                     hidden=int(payload.get("hidden", args.hidden)),
+                                                     grid_cells=env.grid_cells).to(device).eval()
+                            ghost_model.load_state_dict(payload["model"])
+                            ghost_model.refresh_fast()
+                            print("fixed + ТЕНЬ: каждая %d-я итерация против тени (%s)" %
+                                  (args.ghost_every, os.path.basename(args.ghost_file)))
+                        except Exception as exc:  # noqa: BLE001
+                            print("[!] не загрузил тень (%s)" % exc)
+                            ghost_model = None
+                    else:
+                        print("[!] нет файла тени %s" % args.ghost_file)
         elif args.opponent == "random":
             print("противник: случайные действия")
         else:
@@ -1128,6 +1151,24 @@ def main():
             buf_hl = np.empty((T, W, ppo.model.hidden), dtype=np.float32)
         actions_env = np.empty((W, 2, env.num_heads), dtype=np.int32)
 
+        opp_pool = ThreadPoolExecutor(max_workers=1) if args.parallel_opp else None
+
+        def _compute_opp(s1_arr, g1_arr, opp_m):
+            if args.opponent == "mirror":
+                a1_out, _, _, _, _ = ppo.model.act_mem(
+                    s1_arr, grids_to_bits(g1_arr), mem_hs, mem_hl, rng_opp)
+                return a1_out
+            if args.opponent in ("frozen", "ghost", "fixed") and opp_m is not None:
+                if getattr(opp_m, "use_memory", False):
+                    z1 = np.zeros((W, opp_m.hidden), dtype=np.float32)
+                    a1_out, _, _, _, _ = opp_m.act_mem(
+                        s1_arr, grids_to_bits(g1_arr), z1, z1, rng_opp)
+                    return a1_out
+                a1_out, _, _, _ = opp_m.act_numpy(
+                    torch.from_numpy(s1_arr), torch.from_numpy(grids_to_bits(g1_arr)), rng_opp)
+                return a1_out
+            return np.stack([rng_opp.integers(0, n, size=W) for n in head_sizes], axis=1).astype(np.int32)
+
         while not args.eval_only:
             if deadline is not None:
                 if time.time() >= deadline:
@@ -1152,18 +1193,24 @@ def main():
             if args.opponent == "fixed" and opponents:
                 slot = (iteration - 1) % (len(opponents) + 1)
                 opp_model = opponents[slot] if slot < len(opponents) else ppo.model
+                if args.ghost_every > 0 and ghost_model is not None and iteration % args.ghost_every == 0:
+                    opp_model = ghost_model
                 print("[соперник] итерация %d: %s" %
-                      (iteration, os.path.basename(os.path.dirname(getattr(opp_model, "_ckpt_path", ""))) or
-                       ("self" if opp_model is ppo.model else "?")))
+                      (iteration, "ghost" if opp_model is ghost_model else
+                       (os.path.basename(os.path.dirname(getattr(opp_model, "_ckpt_path", ""))) or
+                        ("self" if opp_model is ppo.model else "?"))))
             else:
                 opp_model = opponents[int(rng.integers(len(opponents)))] if opponents else None
             # Смешиваем «тень» игрока с лигой: иначе бот заучит одного соперника.
-            if ghost_model is not None and rng.random() < args.ghost_mix:
+            if args.opponent == "ghost" and ghost_model is not None and rng.random() < args.ghost_mix:
                 opp_model = ghost_model
 
             same_model = (not use_mem) and (args.opponent == "mirror" or opp_model is ppo.model)
+            inf_sec = 0.0
+            env_sec = 0.0
 
             for _t in range(T):
+                t0 = time.perf_counter()
                 # Агент 0 — ученик, агент 1 — противник.
                 # Сначала сохраняем текущие наблюдения агента 0 в буфер роллаута
                 # (env.step перезапишет obs_scalars/obs_grids на месте).
@@ -1186,6 +1233,8 @@ def main():
                     s1 = np.ascontiguousarray(obs_scalars[:, 1, :])
                     g1 = obs_grids[:, 1, :]
 
+                    fut_a1 = opp_pool.submit(_compute_opp, s1, g1, opp_model) if opp_pool is not None else None
+
                     if use_mem:
                         buf_hs[_t] = mem_hs
                         buf_hl[_t] = mem_hl
@@ -1195,25 +1244,17 @@ def main():
                         a0, lp0, v0, _ent = ppo.model.act_numpy(
                             torch.from_numpy(s0), torch.from_numpy(grids_to_bits(g0)), rng)
 
-                    if args.opponent == "mirror":
-                        a1, _, _, _, _ = ppo.model.act_mem(
-                            s1, grids_to_bits(g1), mem_hs, mem_hl, rng)
-                    elif args.opponent in ("frozen", "ghost", "fixed") and opp_model is not None:
-                        if getattr(opp_model, "use_memory", False):
-                            # Снимки лиги наследуют класс ученика; им память не нужна —
-                            # играют от нулевого состояния.
-                            z1 = np.zeros((W, opp_model.hidden), dtype=np.float32)
-                            a1, _, _, _, _ = opp_model.act_mem(
-                                s1, grids_to_bits(g1), z1, z1, rng)
-                        else:
-                            a1, _, _, _ = opp_model.act_numpy(
-                                torch.from_numpy(s1), torch.from_numpy(grids_to_bits(g1)), rng)
+                    if fut_a1 is not None:
+                        a1 = fut_a1.result()
                     else:
-                        a1 = np.stack([rng.integers(0, n, size=W) for n in head_sizes], axis=1).astype(np.int32)
+                        a1 = _compute_opp(s1, g1, opp_model)
 
                 actions_env[:, 0, :] = a0
                 actions_env[:, 1, :] = a1
+                t1 = time.perf_counter()
+                inf_sec += t1 - t0
                 (obs_scalars, obs_grids), rewards, dones = env.step(actions_env)
+                env_sec += time.perf_counter() - t1
 
                 if use_mem:
                     mem_hs = hs_new
@@ -1293,10 +1334,10 @@ def main():
                 window_time = max(now - last_log_time, 1e-6)
                 tick_rate = env.total_ticks / max(elapsed, 1e-6)
                 print(
-                    "итер %4d | решений %8d | %.0f реш/с | %.0f тик/с (%.0fx) | roll %.2fs upd %.2fs | эпизодов %5d (таймаут %4d, ничьих %4d) | "
+                    "итер %4d | решений %8d | %.0f реш/с | %.0f тик/с (%.0fx) | roll %.2fs (inf %.2f env %.2f) upd %.2fs | эпизодов %5d (таймаут %4d, ничьих %4d) | "
                     "WR %.2f | ср.длина %5.1f | R %.2f | pi %.4f | v %.4f | H %.3f | KL %.4f" %
                     (iteration, decisions_done, window_decisions / window_time, tick_rate, tick_rate / 50.0,
-                     roll_sec, upd_sec,
+                     roll_sec, inf_sec, env_sec, upd_sec,
                      stats["episodes"], stats["timeouts"], stats["draws"], winrate, stats["avg_len"],
                      episode_rewards, metrics["policy_loss"], metrics["value_loss"],
                      metrics["entropy"], metrics["kl"])
@@ -1335,6 +1376,8 @@ def main():
         else:
             print("авто-экспорт отключён (--export 0)")
     finally:
+        if "opp_pool" in locals() and opp_pool is not None:
+            opp_pool.shutdown(wait=False)
         env.close()
 
 
