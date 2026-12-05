@@ -46,10 +46,16 @@ echo === Час дообучения против orig8m: %date% %time% ===
   --frameskip 2 ^
   --max-ticks 500 ^
   --seed 1 ^
-  --opponent fixed ^
+  --opponent diverse ^
   --opponent-list "%OPP%" ^
-  --lr 0.00005 ^
-  --ent-coef 0.003 ^
+  --ghost-file "%~dp0ai_sumo\ghost.pt" ^
+  --history-pool 60 ^
+  --opponent-update 40 ^
+  --opp-noise 0.07 ^
+  --opp-temp-min 0.85 ^
+  --opp-temp-max 1.35 ^
+  --lr 0.00003 ^
+  --ent-coef 0.004 ^
   --rewards-file "%~dp0ai_rewards.txt" ^
   --stop-key 0 ^
   --export 0 ^

@@ -402,7 +402,7 @@ class VectorEnv:
         self.workers = []
 
 
-def _sample_heads(out_np, head_slices, rng):
+def _sample_heads(out_np, head_slices, rng, temp=1.0):
     """Быстрое сэмплирование по головам без паддинга до maxw=36."""
     batch = out_np.shape[0]
     nheads = len(head_slices)
@@ -410,15 +410,21 @@ def _sample_heads(out_np, head_slices, rng):
     logp = np.zeros(batch, dtype=np.float32)
     u_all = rng.random((batch, nheads), dtype=np.float32)
     rows = np.arange(batch)
+    inv_t = np.float32(1.0 / temp) if temp != 1.0 else None
     for i, (a, b) in enumerate(head_slices):
         w = b - a
         if w == 2:
-            diff = np.clip(out_np[:, a] - out_np[:, a + 1], -30.0, 30.0)
+            diff = out_np[:, a] - out_np[:, a + 1]
+            if inv_t is not None:
+                diff = diff * inv_t
+            diff = np.clip(diff, -30.0, 30.0)
             p1 = 1.0 / (1.0 + np.exp(diff))
             act = (u_all[:, i] < p1).astype(np.int32)
             picked = np.where(act == 1, p1, 1.0 - p1)
         else:
             lg = out_np[:, a:b]
+            if inv_t is not None:
+                lg = lg * inv_t
             lg = lg - lg.max(axis=1, keepdims=True)
             probs = np.exp(lg)
             probs /= probs.sum(axis=1, keepdims=True)
@@ -482,7 +488,7 @@ class SumoPolicy(nn.Module):
         return logits, value
 
     @torch.no_grad()
-    def act_numpy(self, scalars, grid_bits, rng):
+    def act_numpy(self, scalars, grid_bits, rng, temp=1.0):
         """Быстрое сэмплирование: сеть на torch (4 addmm), выбор действий одной пачкой numpy."""
         if self._fast is not None:
             w_g, b_g, w_s, b_s, w_tr, b_tr, w_out, b_out = self._fast
@@ -503,7 +509,7 @@ class SumoPolicy(nn.Module):
                 start += n
             self._head_slices = slices
 
-        actions, logp = _sample_heads(out_np, self._head_slices, rng)
+        actions, logp = _sample_heads(out_np, self._head_slices, rng, temp=temp)
         value_np = out_np[:, -1].astype(np.float32)
         entropy = None
         return actions, logp, value_np, entropy
@@ -597,7 +603,7 @@ class SumoPolicyMem(SumoPolicy):
         value = self.value(feat).squeeze(-1)
         return logits, value, h
 
-    def _sample(self, out_np, rng):
+    def _sample(self, out_np, rng, temp=1.0):
         """Общее сэмплирование по матрице [batch, sum(heads)+1]."""
         if self._head_slices is None:
             slices, start = [], 0
@@ -605,9 +611,9 @@ class SumoPolicyMem(SumoPolicy):
                 slices.append((start, start + n))
                 start += n
             self._head_slices = slices
-        return _sample_heads(out_np, self._head_slices, rng)
+        return _sample_heads(out_np, self._head_slices, rng, temp=temp)
 
-    def act_mem(self, scalars_np, grid_np, h_short_np, h_long_np, rng):
+    def act_mem(self, scalars_np, grid_np, h_short_np, h_long_np, rng, temp=1.0):
         s = torch.from_numpy(scalars_np)
         g = torch.from_numpy(grid_np)
         hs = torch.from_numpy(h_short_np)
@@ -631,7 +637,7 @@ class SumoPolicyMem(SumoPolicy):
                 out = torch.cat([lg for lg in logits] + [value.unsqueeze(1)], dim=1).numpy()
                 h_new_np = h_new.numpy()
         hl_new = (self.long_decay * h_long_np + (1.0 - self.long_decay) * h_new_np).astype(np.float32)
-        actions, logp = self._sample(out, rng)
+        actions, logp = self._sample(out, rng, temp=temp)
         return actions, logp, out[:, -1].astype(np.float32), h_new_np, hl_new
 
     def evaluate_mem(self, scalars, grid_bits, actions, h_short, h_long):
@@ -851,17 +857,20 @@ def parse_args():
                    help="сбросить value-голову при resume — нужно при смене шкалы награды")
     p.add_argument("--draw-penalty", type=float, default=0.0,
                    help="штраф обоим за ничью (одновременный фриз/смерть); 0 = выключено, рекомендую 1.0")
-    p.add_argument("--opponent", choices=["frozen", "mirror", "random", "ghost", "fixed"], default="frozen",
-                   help="кем управляет второй ти: замороженный снимок (frozen), текущая политика (mirror), "
-                        "случайные действия (random), «тень» игрока (ghost) или фиксированный список (fixed)")
+    p.add_argument("--opponent", choices=["frozen", "mirror", "random", "ghost", "fixed", "diverse"], default="frozen",
+                   help="кем управляет второй ти: frozen, mirror, random, ghost, fixed или diverse (40%% история / 20%% топ / 20%% тень / 20%% self)")
     p.add_argument("--opponent-list", default="",
-                   help="для --opponent fixed: пути к чекпоинтам через ';' (по одному на итерацию, затем self)")
-    p.add_argument("--ghost-file", default=os.path.join(here, "checkpoints", "ghost.pt"),
-                   help="файл «тени» игрока для --opponent ghost")
+                   help="для --opponent fixed/diverse: пути к чекпоинтам через ';'")
+    p.add_argument("--ghost-file", default=os.path.join(here, "ghost.pt"),
+                   help="файл «тени» игрока для --opponent ghost/diverse")
     p.add_argument("--ghost-mix", type=float, default=0.5,
                    help="доля итераций против тени; остальные — против лиги снимков")
     p.add_argument("--opponent-update", type=int, default=40, help="как часто обновлять снимок противника (итераций)")
     p.add_argument("--league-size", type=int, default=3, help="сколько снимков держать в лиге противников")
+    p.add_argument("--history-pool", type=int, default=60, help="для --opponent diverse: сколько исторических снимков хранить в пуле")
+    p.add_argument("--opp-noise", type=float, default=0.0, help="вероятность случайного действия у соперника на шаге (напр. 0.07 = 7%%)")
+    p.add_argument("--opp-temp-min", type=float, default=1.0, help="мин. температура сэмплирования соперника (напр. 0.85)")
+    p.add_argument("--opp-temp-max", type=float, default=1.0, help="макс. температура сэмплирования соперника (напр. 1.35)")
     p.add_argument("--random-spawn", type=int, default=1)
     p.add_argument("--seed", type=int, default=1)
 
@@ -1022,6 +1031,7 @@ def main():
         # Противник: лига снимков (стабильное обучение), текущая политика
         # (симметричный self-play), «тень» игрока или случайные действия.
         opponents = []
+        history_pool = []
         ghost_model = None
         if args.opponent in ("frozen", "ghost"):
             import copy
@@ -1087,6 +1097,62 @@ def main():
                     except Exception as exc:  # noqa: BLE001
                         print("[!] не загрузил соперника %s: %s" % (path, exc))
                 print("противник: список из %d моделей + self каждую 11-ю итерацию" % len(opponents))
+        elif args.opponent == "diverse":
+            import copy
+            # 1) Топ-модели из --opponent-list
+            paths = [p.strip() for p in args.opponent_list.split(";") if p.strip()]
+            for path in paths:
+                if not os.path.isfile(path):
+                    print("[!] топ-соперник не найден: %s" % path)
+                    continue
+                try:
+                    payload = torch.load(path, map_location=device, weights_only=False)
+                    hidden = int(payload.get("hidden", args.hidden))
+                    heads = list(payload.get("head_sizes", env.head_sizes))
+                    nscal = int(payload.get("num_scalars", env.num_scalars))
+                    if payload.get("use_memory", False):
+                        om = SumoPolicyMem(nscal, heads, hidden=hidden, grid_cells=env.grid_cells,
+                                           use_long=bool(payload.get("use_long", False))).to(device).eval()
+                    else:
+                        om = SumoPolicy(nscal, heads, hidden=hidden, grid_cells=env.grid_cells).to(device).eval()
+                    om.load_state_dict(payload["model"])
+                    om.refresh_fast()
+                    om._ckpt_path = path
+                    opponents.append(om)
+                    print("топ-соперник: %s (%d решений)" %
+                          (os.path.basename(os.path.dirname(path)), payload.get("decisions", 0)))
+                except Exception as exc:  # noqa: BLE001
+                    print("[!] не загрузил топ-соперника %s: %s" % (path, exc))
+            # 2) Исторический пул снимков (до --history-pool моделей)
+            history_pool = [copy.deepcopy(ppo.model).eval()]
+            history_pool[0].refresh_fast()
+            if resume_league:
+                for sd in resume_league[:max(1, args.history_pool)]:
+                    try:
+                        hm = copy.deepcopy(ppo.model).eval()
+                        hm.load_state_dict(sd)
+                        hm.refresh_fast()
+                        history_pool.append(hm)
+                    except Exception:
+                        pass
+            # 3) Тень игрока
+            if args.ghost_file and os.path.isfile(args.ghost_file):
+                try:
+                    payload = torch.load(args.ghost_file, map_location=device, weights_only=False)
+                    ghost_model = SumoPolicy(int(payload.get("num_scalars", env.num_scalars)),
+                                             list(payload.get("head_sizes", env.head_sizes)),
+                                             hidden=int(payload.get("hidden", args.hidden)),
+                                             grid_cells=env.grid_cells).to(device).eval()
+                    ghost_model.load_state_dict(payload["model"])
+                    ghost_model.refresh_fast()
+                    print("тень игрока загружена: %s (%s примеров)" %
+                          (os.path.basename(args.ghost_file), payload.get("samples", "?")))
+                except Exception as exc:  # noqa: BLE001
+                    print("[!] не загрузил тень (%s)" % exc)
+                    ghost_model = None
+            print("противник: DIVERSE (40%% история [пул до %d], 20%% топ [%d], 20%% тень [%s], 20%% self | шум %.0f%%, темп %.2f..%.2f)" %
+                  (args.history_pool, len(opponents), "да" if ghost_model else "нет",
+                   100.0 * args.opp_noise, args.opp_temp_min, args.opp_temp_max))
         elif args.opponent == "random":
             print("противник: случайные действия")
         else:
@@ -1134,21 +1200,28 @@ def main():
 
         opp_pool = ThreadPoolExecutor(max_workers=1) if args.parallel_opp else None
 
-        def _compute_opp(s1_arr, g1_arr, opp_m):
+        def _compute_opp(s1_arr, g1_arr, opp_m, opp_temp=1.0):
             if args.opponent == "mirror":
                 a1_out, _, _, _, _ = ppo.model.act_mem(
-                    s1_arr, grids_to_bits(g1_arr), mem_hs, mem_hl, rng_opp)
-                return a1_out
-            if args.opponent in ("frozen", "ghost", "fixed") and opp_m is not None:
+                    s1_arr, grids_to_bits(g1_arr), mem_hs, mem_hl, rng_opp, temp=opp_temp)
+            elif args.opponent in ("frozen", "ghost", "fixed", "diverse") and opp_m is not None:
                 if getattr(opp_m, "use_memory", False):
                     z1 = np.zeros((W, opp_m.hidden), dtype=np.float32)
                     a1_out, _, _, _, _ = opp_m.act_mem(
-                        s1_arr, grids_to_bits(g1_arr), z1, z1, rng_opp)
-                    return a1_out
-                a1_out, _, _, _ = opp_m.act_numpy(
-                    torch.from_numpy(s1_arr), torch.from_numpy(grids_to_bits(g1_arr)), rng_opp)
+                        s1_arr, grids_to_bits(g1_arr), z1, z1, rng_opp, temp=opp_temp)
+                else:
+                    a1_out, _, _, _ = opp_m.act_numpy(
+                        torch.from_numpy(s1_arr), torch.from_numpy(grids_to_bits(g1_arr)), rng_opp, temp=opp_temp)
+            else:
+                a1_out = np.stack([rng_opp.integers(0, n, size=W) for n in head_sizes], axis=1).astype(np.int32)
                 return a1_out
-            return np.stack([rng_opp.integers(0, n, size=W) for n in head_sizes], axis=1).astype(np.int32)
+            if args.opp_noise > 0.0:
+                mask = rng_opp.random(W) < args.opp_noise
+                if mask.any():
+                    k = int(mask.sum())
+                    rand_a = np.stack([rng_opp.integers(0, n, size=k) for n in head_sizes], axis=1).astype(np.int32)
+                    a1_out[mask] = rand_a
+            return a1_out
 
         while not args.eval_only:
             if deadline is not None:
@@ -1171,7 +1244,23 @@ def main():
             t_roll_start = time.perf_counter()
 
             # выбираем соперника на эту итерацию
-            if args.opponent == "fixed" and opponents:
+            opp_temp = 1.0
+            if args.opp_temp_max > args.opp_temp_min:
+                opp_temp = float(rng.uniform(args.opp_temp_min, args.opp_temp_max))
+            elif args.opp_temp_min != 1.0:
+                opp_temp = float(args.opp_temp_min)
+
+            if args.opponent == "diverse":
+                r = float(rng.random())
+                if r < 0.40 and history_pool:
+                    opp_model = history_pool[int(rng.integers(len(history_pool)))]
+                elif r < 0.60 and opponents:
+                    opp_model = opponents[int(rng.integers(len(opponents)))]
+                elif r < 0.80 and ghost_model is not None:
+                    opp_model = ghost_model
+                else:
+                    opp_model = ppo.model
+            elif args.opponent == "fixed" and opponents:
                 slot = (iteration - 1) % (len(opponents) + 1)
                 opp_model = opponents[slot] if slot < len(opponents) else ppo.model
                 print("[соперник] итерация %d: %s" %
@@ -1179,11 +1268,16 @@ def main():
                        ("self" if opp_model is ppo.model else "?")))
             else:
                 opp_model = opponents[int(rng.integers(len(opponents)))] if opponents else None
-            # Смешиваем «тень» игрока с лигой: иначе бот заучит одного соперника.
-            if ghost_model is not None and rng.random() < args.ghost_mix:
-                opp_model = ghost_model
+                # Смешиваем «тень» игрока с лигой: иначе бот заучит одного соперника.
+                if ghost_model is not None and rng.random() < args.ghost_mix:
+                    opp_model = ghost_model
 
-            same_model = (not use_mem) and (args.opponent == "mirror" or opp_model is ppo.model)
+            same_model = (
+                (not use_mem)
+                and args.opp_noise == 0.0
+                and opp_temp == 1.0
+                and (args.opponent == "mirror" or opp_model is ppo.model)
+            )
             inf_sec = 0.0
             env_sec = 0.0
 
@@ -1211,7 +1305,7 @@ def main():
                     s1 = np.ascontiguousarray(obs_scalars[:, 1, :])
                     g1 = obs_grids[:, 1, :]
 
-                    fut_a1 = opp_pool.submit(_compute_opp, s1, g1, opp_model) if opp_pool is not None else None
+                    fut_a1 = opp_pool.submit(_compute_opp, s1, g1, opp_model, opp_temp) if opp_pool is not None else None
 
                     if use_mem:
                         buf_hs[_t] = mem_hs
@@ -1225,7 +1319,7 @@ def main():
                     if fut_a1 is not None:
                         a1 = fut_a1.result()
                     else:
-                        a1 = _compute_opp(s1, g1, opp_model)
+                        a1 = _compute_opp(s1, g1, opp_model, opp_temp)
 
                 actions_env[:, 0, :] = a0
                 actions_env[:, 1, :] = a1
@@ -1324,7 +1418,18 @@ def main():
                 last_log_time = now
                 last_log_decisions = decisions_done
 
-            if args.opponent != "fixed" and opponents and iteration % args.opponent_update == 0:
+            if args.opponent == "diverse" and iteration % args.opponent_update == 0:
+                import copy
+                snap = copy.deepcopy(ppo.model).eval()
+                snap.refresh_fast()
+                if len(history_pool) < max(1, args.history_pool):
+                    history_pool.append(snap)
+                else:
+                    # Случайно заменяем один из старых снимков, сохраняя разнообразие
+                    history_pool[int(rng.integers(len(history_pool)))] = snap
+                print("исторический пул обновлён: %d/%d снимков (итер %d)" %
+                      (len(history_pool), args.history_pool, iteration))
+            elif args.opponent != "fixed" and opponents and iteration % args.opponent_update == 0:
                 slot = (iteration // max(1, args.opponent_update)) % len(opponents)
                 opponents[slot].load_state_dict(ppo.model.state_dict())
                 opponents[slot].refresh_fast()
